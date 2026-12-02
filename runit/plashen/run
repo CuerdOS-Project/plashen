@@ -1,28 +1,13 @@
 #!/bin/sh
 exec 2>&1
 
-SPLASH=/usr/share/plashen/splash.webp
-
+# plashen currently uses /dev/tty3 directly.
 # Wait until the kernel has exposed the framebuffer device.
 while [ ! -c /dev/fb0 ]; do
-    sleep 0.1
+	sleep 0.1
 done
-
-# plashen writes this marker when it decides the boot is finished
-# (login detected, VT switched away, or timeout). runsv restarts this
-# script after a clean exit, and here we must not paint again.
-if [ -f /run/plashen/boot-done ]; then
-    exec sleep inf
-fi
-
-# Avoid a hot restart loop when the splash image is missing.
-if [ ! -r "$SPLASH" ]; then
-    echo "plashen: $SPLASH missing"
-    sleep 5
-    exit 1
-fi
 
 # Switch to the VT used by the splash before starting the renderer.
 /usr/bin/chvt 3 || exit 1
 
-exec /usr/bin/plashen "$SPLASH"
+exec /usr/bin/plashen /usr/share/plashen/splash.webp
