@@ -14,11 +14,20 @@
 #include <sys/mman.h>
 #include <linux/fb.h>
 #include <linux/kd.h>
+#include <linux/vt.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 #include <webp/decode.h>
 #include <webp/demux.h>
 
 static volatile sig_atomic_t stop_requested = 0;
+
+/*
+ * File descriptor of the VT used by the splash, or -1.
+ * Used to detect that the user switched away from it.
+ */
+static int splash_tty_fd = -1;
 
 static void handle_signal(int sig)
 {
@@ -263,6 +272,273 @@ static long elapsed_ms(
 }
 
 /*
+ * Boot-finished detection.
+ *
+ * The splash ends by itself when a login session becomes available:
+ * any display manager, or a getty running on the login VT.
+ * A hard timeout guarantees the console is never hidden forever.
+ */
+#define BOOT_TIMEOUT_SECS      120
+#define BOOT_CHECK_INTERVAL_MS 250
+#define BOOT_VT_GRACE_MS       2000
+
+/* VT shown by the splash and VT handed back to the user. */
+#define SPLASH_VT 3
+#define LOGIN_VT  1
+
+/* Getty name must have this tty among its arguments. */
+#define LOGIN_TTY "tty1"
+
+/*
+ * Display managers, matched as a prefix of the process name
+ * (argv[0] basename). Prefix matching covers variants such as
+ * "lxdm-binary" or greeter helper processes.
+ */
+static const char *const login_dm_names[] = {
+    "sddm", "lightdm", "greetd", "gdm", "lxdm",
+    "slim", "xdm", "nodm", "lemurs", "ly", NULL
+};
+
+/*
+ * Getty implementations, also prefix matched, but only counted
+ * when they actually run on the login VT.
+ */
+static const char *const login_getty_names[] = {
+    "agetty", "getty", "mingetty", NULL
+};
+
+static const char *basename_of(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+
+    return slash ? slash + 1 : path;
+}
+
+/*
+ * Check one /proc/<pid>/cmdline buffer
+ * (arguments are NUL separated).
+ */
+static int cmdline_is_login(
+    const char *buf,
+    ssize_t length,
+    const char **matched)
+{
+    const char *argv0 = NULL;
+    const char *p = buf;
+    const char *end = buf + length;
+
+    int has_login_tty = 0;
+
+    while (p < end) {
+
+        size_t len = strnlen(p, (size_t)(end - p));
+
+        if (len == 0) {
+            p++;
+            continue;
+        }
+
+        if (!argv0)
+            argv0 = p;
+
+        if (len == strlen(LOGIN_TTY) &&
+            strncmp(p, LOGIN_TTY, len) == 0) {
+
+            has_login_tty = 1;
+        }
+
+        p += len;
+
+        if (p < end)
+            p++; /* skip the NUL separator */
+    }
+
+    if (!argv0)
+        return 0;
+
+    const char *name = basename_of(argv0);
+    size_t i;
+
+    for (i = 0; login_dm_names[i]; i++) {
+        if (strncmp(name, login_dm_names[i],
+            strlen(login_dm_names[i])) == 0) {
+
+            *matched = login_dm_names[i];
+            return 1;
+        }
+    }
+
+    if (has_login_tty) {
+        for (i = 0; login_getty_names[i]; i++) {
+            if (strncmp(name, login_getty_names[i],
+                strlen(login_getty_names[i])) == 0) {
+
+                *matched = login_getty_names[i];
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * Scan /proc for a display manager or for a getty on the login VT.
+ */
+static int login_process_running(const char **matched)
+{
+    DIR *dir = opendir("/proc");
+
+    if (!dir)
+        return 0;
+
+    struct dirent *entry;
+    int found = 0;
+
+    while (!found && (entry = readdir(dir)) != NULL) {
+
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+            continue;
+
+        char path[272];
+        char cmdline[4096];
+
+        snprintf(path, sizeof(path),
+            "/proc/%s/cmdline", entry->d_name);
+
+        int fd = open(path, O_RDONLY);
+
+        if (fd < 0)
+            continue;
+
+        ssize_t length = read(fd, cmdline, sizeof(cmdline));
+
+        close(fd);
+
+        if (length <= 0)
+            continue;
+
+        found = cmdline_is_login(cmdline, length, matched);
+    }
+
+    closedir(dir);
+
+    return found;
+}
+
+/*
+ * Tell the restarted run script not to paint the splash again.
+ * /run is tmpfs, so the marker never survives a reboot.
+ */
+static void write_boot_done_marker(void)
+{
+    mkdir("/run/plashen", 0755);
+
+    int fd = open(
+        "/run/plashen/boot-done",
+        O_WRONLY | O_CREAT | O_CLOEXEC,
+        0644
+    );
+
+    if (fd >= 0)
+        close(fd);
+}
+
+/*
+ * Hand the console back to the login VT, but only if the user
+ * is still looking at the splash VT.
+ */
+static void release_console(int tty_fd)
+{
+    struct vt_stat state;
+
+    if (ioctl(tty_fd, VT_GETSTATE, &state) < 0)
+        return;
+
+    if ((int)state.v_active != SPLASH_VT)
+        return;
+
+    ioctl(tty_fd, VT_ACTIVATE, LOGIN_VT);
+}
+
+/*
+ * Throttled boot-finished check, safe to call from the frame loops.
+ */
+static int boot_done(void)
+{
+    static long next_check_ms = 0;
+    static long deadline_ms = 0;
+    static long started_ms = 0;
+    static int decided = 0;
+
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+
+    long now_ms =
+    now.tv_sec * 1000L + now.tv_nsec / 1000000L;
+
+    if (started_ms == 0)
+        started_ms = now_ms;
+
+    if (deadline_ms == 0)
+        deadline_ms = now_ms + BOOT_TIMEOUT_SECS * 1000L;
+
+    if (now_ms < next_check_ms)
+        return decided;
+
+    next_check_ms = now_ms + BOOT_CHECK_INTERVAL_MS;
+
+    if (now_ms >= deadline_ms) {
+        fprintf(stderr, "plashen: boot timeout reached\n");
+
+        write_boot_done_marker();
+
+        decided = 1;
+        return 1;
+    }
+
+    /*
+     * The user switched to another VT: keep the console there
+     * and stop animating an invisible splash.
+     */
+    if (splash_tty_fd >= 0 &&
+        now_ms - started_ms > BOOT_VT_GRACE_MS) {
+
+        struct vt_stat state;
+
+        if (ioctl(splash_tty_fd, VT_GETSTATE, &state) == 0 &&
+            (int)state.v_active != SPLASH_VT) {
+
+            fprintf(stderr,
+                "plashen: console switched away from the splash VT\n");
+
+            write_boot_done_marker();
+
+            decided = 1;
+            return 1;
+        }
+    }
+
+    const char *matched = NULL;
+
+    if (login_process_running(&matched)) {
+        fprintf(
+            stderr,
+            "plashen: login session detected via '%s'\n",
+            matched
+        );
+
+        write_boot_done_marker();
+
+        decided = 1;
+        return 1;
+    }
+
+    return decided;
+}
+
+/*
  * Decode and display an animated WebP.
  */
 static int show_webp(
@@ -353,11 +629,11 @@ static int show_webp(
             info.frame_count
         );
 
-        while (!stop_requested) {
+        while (!stop_requested && !boot_done()) {
             int previous_timestamp = 0;
             int frames_played = 0;
 
-            while (!stop_requested &&
+            while (!stop_requested && !boot_done() &&
                 WebPAnimDecoderHasMoreFrames(decoder)) {
 
                 struct timespec frame_start;
@@ -463,6 +739,8 @@ int main(int argc, char **argv)
     sigaction(SIGHUP, &sa, NULL);
 
     tty_fd = open("/dev/tty3", O_RDWR | O_CLOEXEC);
+
+    splash_tty_fd = tty_fd;
 
     if (tty_fd < 0) {
         perror("Cannot open TTY");
@@ -599,12 +877,14 @@ int main(int argc, char **argv)
                             height
                         );
 
-                        while (!stop_requested)
+                        while (!stop_requested && !boot_done())
                             sleep(1);
                     }
 
                     ioctl(tty_fd, KDSETMODE, original_kd_mode);
                     kd_mode_changed = 0;
+
+                    release_console(tty_fd);
 
                     munmap(fb, fix.smem_len);
                     fb = MAP_FAILED;
