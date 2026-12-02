@@ -1,0 +1,13 @@
+#!/bin/sh
+exec 2>&1
+
+# plashen currently uses /dev/tty3 directly.
+# Wait until the kernel has exposed the framebuffer device.
+while [ ! -c /dev/fb0 ]; do
+	sleep 0.1
+done
+
+# Switch to the VT used by the splash before starting the renderer.
+/usr/bin/chvt 3 || exit 1
+
+exec /usr/bin/plashen /usr/share/plashen/splash.webp
