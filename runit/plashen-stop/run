@@ -1,0 +1,21 @@
+#!/bin/sh
+exec 2>&1
+
+SPLASH_VT=tty3
+ACTIVE=/sys/class/tty/tty0/active
+
+i=0
+while [ "$(cat $ACTIVE)" != "$SPLASH_VT" ] && [ $i -lt 300 ]; do
+    sleep 0.1; i=$((i+1))
+done
+
+i=0
+while [ "$(cat $ACTIVE)" = "$SPLASH_VT" ] && [ $i -lt 900 ]; do
+    sleep 0.1; i=$((i+1))
+done
+
+[ "$(cat $ACTIVE)" = "$SPLASH_VT" ] && /usr/bin/chvt 1
+
+/usr/bin/sv down /var/service/plashen
+
+exec sleep inf
