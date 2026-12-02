@@ -1,0 +1,12 @@
+# Opciones de plashen (ver ./run). Descomenta lo que quieras cambiar.
+
+# Servicios que deben estar levantados para dar el arranque por terminado.
+# Vacío = todos los de /var/service.
+#WAIT_SERVICES="dbus sddm"
+
+#MIN_SECONDS=2
+#MAX_SECONDS=60
+
+# VT a la que volver al terminar (por defecto, la que había antes).
+# Pon la de tu gestor de sesión si no es la anterior, p. ej. 7.
+#RETURN_VT=7

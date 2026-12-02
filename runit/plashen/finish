@@ -1,0 +1,6 @@
+#!/bin/sh
+# Se ejecuta cada vez que termina ./run.
+# Es un splash de un solo uso: lo dejamos parado para que runit no lo
+# relance (si no, reaparecería en cuanto 'run' sale).
+export SVDIR=/var/service
+exec sv down .

@@ -1,13 +1,74 @@
 #!/bin/sh
 exec 2>&1
+export SVDIR=/var/service
 
-# plashen currently uses /dev/tty3 directly.
-# Wait until the kernel has exposed the framebuffer device.
+# --- Valores por defecto (se pueden cambiar en ./conf) ---------------------
+PLASHEN_BIN=/usr/bin/plashen
+SPLASH_FILE=/usr/share/plashen/splash.webp
+SPLASH_VT=3          # debe coincidir con /dev/tty3 de main.c
+WAIT_SERVICES=""     # vacío = todos los servicios activados; o ej. "dbus sddm"
+MIN_SECONDS=2        # tiempo mínimo que se ve el splash
+MAX_SECONDS=60       # límite de seguridad: se cierra pase lo que pase
+RETURN_VT=""         # vacío = la VT que estaba activa antes del splash
+[ -r ./conf ] && . ./conf
+
+# Espera a que el kernel exponga el framebuffer.
 while [ ! -c /dev/fb0 ]; do
 	sleep 0.1
 done
 
-# Switch to the VT used by the splash before starting the renderer.
-/usr/bin/chvt 3 || exit 1
+# Guarda la VT actual para poder volver a ella.
+PREV_VT=$(fgconsole 2>/dev/null) || PREV_VT=1
+chvt "$SPLASH_VT" || exit 1
 
-exec /usr/bin/plashen /usr/share/plashen/splash.webp
+"$PLASHEN_BIN" "$SPLASH_FILE" &
+PLASHEN_PID=$!
+
+stop_splash() {
+	# Primero salimos de la VT del splash (evita ver un parpadeo de la
+	# consola de texto) y solo si seguimos en ella: si el gestor de
+	# sesión ya ha cambiado de VT por su cuenta, no lo tocamos.
+	if [ "$(fgconsole 2>/dev/null)" = "$SPLASH_VT" ]; then
+		chvt "${RETURN_VT:-$PREV_VT}"
+	fi
+	# SIGTERM: plashen restaura KD_TEXT y cierra el framebuffer.
+	kill "$PLASHEN_PID" 2>/dev/null
+	wait "$PLASHEN_PID" 2>/dev/null
+}
+
+# 'sv down plashen' o apagado del sistema.
+trap 'stop_splash; exit 0' TERM INT HUP
+
+# ¿Está el sistema listo?
+system_ready() {
+	if [ -n "$WAIT_SERVICES" ]; then
+		for s in $WAIT_SERVICES; do
+			sv -w 1 check "$s" >/dev/null 2>&1 || return 1
+		done
+		return 0
+	fi
+	for d in "$SVDIR"/*/; do
+		d=${d%/}
+		[ "${d##*/}" = "plashen" ] && continue
+		[ -e "$d/down" ] && continue          # desactivado a propósito
+		sv -w 1 check "$d" >/dev/null 2>&1 || return 1
+	done
+	return 0
+}
+
+t0=$(date +%s)
+while kill -0 "$PLASHEN_PID" 2>/dev/null; do
+	elapsed=$(( $(date +%s) - t0 ))
+	if [ "$elapsed" -ge "$MIN_SECONDS" ] && system_ready; then
+		echo "sistema listo tras ${elapsed}s, cerrando splash"
+		break
+	fi
+	if [ "$elapsed" -ge "$MAX_SECONDS" ]; then
+		echo "tiempo máximo (${MAX_SECONDS}s) alcanzado, cerrando splash"
+		break
+	fi
+	sleep 0.5
+done
+
+stop_splash
+exit 0
