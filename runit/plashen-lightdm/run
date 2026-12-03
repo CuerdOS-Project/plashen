@@ -1,0 +1,13 @@
+#!/bin/sh
+exec 2>&1
+
+pkill -TERM -x plashen 2>/dev/null || true
+
+while pgrep -x plashen >/dev/null 2>&1; do
+    sleep 0.1
+done
+
+sv check dbus >/dev/null || exit 1
+install -d -m0711 -olightdm -glightdm /run/lightdm
+[ -f ./conf ] && . ./conf
+exec lightdm
