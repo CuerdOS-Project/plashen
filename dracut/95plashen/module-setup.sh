@@ -14,5 +14,5 @@ install() {
     inst_binary /usr/sbin/chvt
     inst_simple /usr/share/plashen/splash.webp
 
-    inst_hook pre-pivot 90 "$moddir/start-plashen.sh"
+    inst_hook pre-udev 90 "$moddir/start-plashen.sh"
 }

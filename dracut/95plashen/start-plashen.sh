@@ -1,27 +1,38 @@
 #!/bin/sh
 
-i=0
-fb_name=""
+(
+    i=0
+    fb_name=""
+    fb_bpp=""
 
-while [ "$i" -lt 50 ]; do
-    fb_name=$(cat /sys/class/graphics/fb0/name 2>/dev/null)
+    # Esperar hasta 30 segundos a que aparezca un framebuffer compatible.
+    while [ "$i" -lt 300 ]; do
+        if [ -c /dev/fb0 ] && [ -r /sys/class/graphics/fb0/name ]; then
+            fb_name=$(cat /sys/class/graphics/fb0/name 2>/dev/null)
+            fb_bpp=$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)
 
-    case "$fb_name" in
-        *drmfb*) break ;;
-    esac
+            # El renderizador actual requiere 32 bpp.
+            if [ -n "$fb_name" ] && [ "$fb_bpp" = "32" ]; then
+                break
+            fi
+        fi
 
-    sleep 0.1
-    i=$((i + 1))
-done
+        sleep 0.1
+        i=$((i + 1))
+    done
 
-case "$fb_name" in
-    *drmfb*) ;;
-    *) return 0 ;;
-esac
+    # No se encontró un framebuffer adecuado.
+    [ -n "$fb_name" ] && [ "$fb_bpp" = "32" ] || exit 0
 
-/usr/sbin/chvt 3 || return 0
+    # Activar la VT utilizada por Plashen.
+    /usr/sbin/chvt 3 >/dev/null 2>&1 || true
 
-/usr/bin/plashen /usr/share/plashen/splash.webp \
-    >/dev/null 2>&1 &
+    # Iniciar el splash.
+    /usr/bin/plashen /usr/share/plashen/splash.webp \
+        >/run/plashen.log 2>&1 &
+
+    echo $! >/run/plashen.pid
+
+) </dev/null >/dev/null 2>&1 &
 
 return 0
