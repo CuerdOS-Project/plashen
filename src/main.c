@@ -11,7 +11,7 @@
 #include <strings.h>
 #include <time.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
+#include <errno.h>
 #include <linux/fb.h>
 #include <linux/kd.h>
 
@@ -201,43 +201,6 @@ static void render_image(
 
 
 /*
- * Copy the completed RAM buffer to the framebuffer.
- */
-static void present_frame(
-    uint8_t *fb,
-    const struct fb_fix_screeninfo *fix,
-    const struct fb_var_screeninfo *var,
-    const uint32_t *buffer)
-{
-    size_t row_size = (size_t)var->xres * sizeof(uint32_t);
-
-    for (unsigned int y = 0; y < var->yres; y++) {
-        uint8_t *destination =
-        fb +
-        (size_t)(y + var->yoffset) * fix->line_length +
-        (size_t)var->xoffset * sizeof(uint32_t);
-
-        const uint32_t *source =
-        buffer + (size_t)y * var->xres;
-
-        memcpy(destination, source, row_size);
-    }
-}
-
-static void draw_image(
-    uint32_t *buffer,
-    uint8_t *fb,
-    const struct fb_fix_screeninfo *fix,
-    const struct fb_var_screeninfo *var,
-    const unsigned char *image,
-    int width,
-    int height)
-{
-    render_image(buffer, var, image, width, height);
-    present_frame(fb, fix, var, buffer);
-}
-
-/*
  * Sleep while remaining responsive to termination signals.
  */
 static int sleep_ms(int milliseconds)
@@ -251,6 +214,214 @@ static int sleep_ms(int milliseconds)
         ;
 
     return stop_requested ? -1 : 0;
+}
+
+
+#define FB_DEVICE "/dev/fb0"
+
+/* How long to wait for the framebuffer to come back after a driver handover. */
+#define REOPEN_TIMEOUT_MS 5000
+
+/*
+ * Framebuffer state.
+ *
+ * Writes go through pwrite() instead of mmap(): when the kernel replaces
+ * the firmware framebuffer (efifb/simpledrm) with the GPU driver's one
+ * (amdgpu, i915...), a mapping of the old device becomes invalid, while a
+ * write on the old file descriptor simply fails and can be recovered from.
+ */
+struct display {
+    int fd;
+    struct fb_fix_screeninfo fix;
+    struct fb_var_screeninfo var;
+    uint32_t *buffer;
+};
+
+static void display_close(struct display *d)
+{
+    if (d->fd >= 0)
+        close(d->fd);
+
+    d->fd = -1;
+
+    free(d->buffer);
+    d->buffer = NULL;
+}
+
+static int display_open(struct display *d)
+{
+    d->fd = -1;
+    d->buffer = NULL;
+
+    d->fd = open(FB_DEVICE, O_RDWR | O_CLOEXEC);
+
+    if (d->fd < 0)
+        return -1;
+
+    if (ioctl(d->fd, FBIOGET_FSCREENINFO, &d->fix) < 0 ||
+        ioctl(d->fd, FBIOGET_VSCREENINFO, &d->var) < 0) {
+        display_close(d);
+    return -1;
+        }
+
+        const struct fb_var_screeninfo *var = &d->var;
+        const struct fb_fix_screeninfo *fix = &d->fix;
+
+        if (var->bits_per_pixel != 32 ||
+            fix->visual != FB_VISUAL_TRUECOLOR ||
+            var->red.length != 8 ||
+            var->green.length != 8 ||
+            var->blue.length != 8 ||
+            var->xres == 0 ||
+            var->yres == 0) {
+
+            fprintf(stderr, "Unsupported framebuffer format\n");
+        display_close(d);
+        return -1;
+            }
+
+            size_t required =
+            (size_t)(var->yoffset + var->yres) * fix->line_length;
+
+            if (required > fix->smem_len ||
+                fix->line_length < (var->xoffset + var->xres) * 4ULL) {
+
+                fprintf(stderr, "Invalid framebuffer dimensions\n");
+            display_close(d);
+            return -1;
+                }
+
+                size_t pixel_count = (size_t)var->xres * var->yres;
+
+                if (pixel_count / var->xres != var->yres ||
+                    pixel_count > SIZE_MAX / sizeof(uint32_t)) {
+
+                    fprintf(stderr, "Backbuffer size overflow\n");
+                display_close(d);
+                return -1;
+                    }
+
+                    d->buffer = calloc(pixel_count, sizeof(uint32_t));
+
+                    if (!d->buffer) {
+                        perror("Framebuffer backbuffer allocation");
+                        display_close(d);
+                        return -1;
+                    }
+
+                    return 0;
+}
+
+/*
+ * Reopen the framebuffer, waiting for it to reappear if needed.
+ * Returns 0 on success, -1 on timeout or when a stop was requested.
+ */
+static int display_reopen(struct display *d, int timeout_ms)
+{
+    display_close(d);
+
+    for (int waited = 0; !stop_requested; waited += 100) {
+        if (display_open(d) == 0)
+            return 0;
+
+        if (waited >= timeout_ms)
+            break;
+
+        if (sleep_ms(100) < 0)
+            break;
+    }
+
+    return -1;
+}
+
+static int write_all(int fd, const void *data, size_t size, off_t offset)
+{
+    const uint8_t *p = data;
+
+    while (size > 0) {
+        ssize_t n = pwrite(fd, p, size, offset);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+
+            return -1;
+        }
+
+        if (n == 0)
+            return -1;
+
+        p += n;
+        size -= (size_t)n;
+        offset += n;
+    }
+
+    return 0;
+}
+
+/*
+ * Copy the completed RAM buffer to the framebuffer.
+ */
+static int present_frame(struct display *d)
+{
+    const struct fb_fix_screeninfo *fix = &d->fix;
+    const struct fb_var_screeninfo *var = &d->var;
+
+    size_t row_size = (size_t)var->xres * sizeof(uint32_t);
+
+    /* Fast path: contiguous framebuffer, one single write. */
+    if (var->xoffset == 0 && fix->line_length == row_size) {
+        return write_all(
+            d->fd,
+            d->buffer,
+            row_size * var->yres,
+            (off_t)var->yoffset * fix->line_length
+        );
+    }
+
+    for (unsigned int y = 0; y < var->yres; y++) {
+        off_t offset =
+        (off_t)(y + var->yoffset) * fix->line_length +
+        (off_t)var->xoffset * sizeof(uint32_t);
+
+        if (write_all(
+            d->fd,
+            d->buffer + (size_t)y * var->xres,
+                      row_size,
+                      offset) < 0)
+            return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * Draw an image; if the framebuffer disappeared (driver handover),
+ * reopen it and try again. Returns 0 on success (or when stopping).
+ */
+static int draw_image(
+    struct display *d,
+    const unsigned char *image,
+    int width,
+    int height)
+{
+    for (int attempt = 0; attempt < 3 && !stop_requested; attempt++) {
+        render_image(d->buffer, &d->var, image, width, height);
+
+        if (present_frame(d) == 0)
+            return 0;
+
+        fprintf(
+            stderr,
+            "Framebuffer write failed (%s), reopening\n",
+                strerror(errno)
+        );
+
+        if (display_reopen(d, REOPEN_TIMEOUT_MS) < 0)
+            break;
+    }
+
+    return stop_requested ? 0 : -1;
 }
 
 /*
@@ -270,10 +441,7 @@ static long elapsed_ms(
  */
 static int show_webp(
     const char *path,
-    uint8_t *fb,
-    const struct fb_fix_screeninfo *fix,
-    const struct fb_var_screeninfo *var,
-    uint32_t *buffer)
+    struct display *display)
 {
     FILE *file = fopen(path, "rb");
 
@@ -380,23 +548,25 @@ static int show_webp(
             return -1;
                 }
 
-                draw_image(
-                    buffer,
-                    fb,
-                    fix,
-                    var,
+                if (draw_image(
+                    display,
                     frame,
                     (int)info.canvas_width,
-                           (int)info.canvas_height
-                );
+                               (int)info.canvas_height) < 0) {
 
-                int delay = timestamp - previous_timestamp;
-                previous_timestamp = timestamp;
+                    fprintf(stderr, "Cannot draw WebP frame\n");
+                WebPAnimDecoderDelete(decoder);
+                free(data);
+                return -1;
+                               }
 
-                frames_played++;
+                               int delay = timestamp - previous_timestamp;
+                               previous_timestamp = timestamp;
 
-                if (delay < 1)
-                    delay = 1;
+                               frames_played++;
+
+                               if (delay < 1)
+                                   delay = 1;
 
                 clock_gettime(CLOCK_MONOTONIC, &frame_end);
 
@@ -431,18 +601,13 @@ static int show_webp(
 int main(int argc, char **argv)
 {
     int tty_fd = -1;
-    int fb_fd = -1;
 
     int original_kd_mode = KD_TEXT;
     int kd_mode_changed = 0;
 
-    uint8_t *fb = MAP_FAILED;
-    uint32_t *backbuffer = NULL;
+    struct display display = { .fd = -1, .buffer = NULL };
 
     unsigned char *image = NULL;
-
-    struct fb_fix_screeninfo fix;
-    struct fb_var_screeninfo var;
 
     if (argc != 2) {
         fprintf(
@@ -481,152 +646,65 @@ int main(int argc, char **argv)
         goto error;
     }
 
-    fb_fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
-
-    if (fb_fd < 0) {
-        perror("Cannot open framebuffer");
+    if (display_open(&display) < 0) {
+        fprintf(stderr, "Cannot open framebuffer\n");
         goto error;
     }
 
-    if (ioctl(fb_fd, FBIOGET_FSCREENINFO, &fix) < 0 ||
-        ioctl(fb_fd, FBIOGET_VSCREENINFO, &var) < 0) {
+    if (ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) < 0) {
+        perror("KDSETMODE");
+        goto error;
+    }
 
-        perror("Framebuffer ioctl");
-    goto error;
+    kd_mode_changed = 1;
+
+    const char *extension = strrchr(argv[1], '.');
+
+    if (extension && strcasecmp(extension, ".webp") == 0) {
+
+        if (show_webp(argv[1], &display) < 0)
+            goto error;
+
+    } else {
+
+        int width;
+        int height;
+        int channels;
+
+        image = stbi_load(argv[1], &width, &height, &channels, 4);
+
+        if (!image) {
+            fprintf(stderr, "Cannot load image: %s\n", argv[1]);
+            goto error;
         }
 
-        if (var.bits_per_pixel != 32 ||
-            fix.visual != FB_VISUAL_TRUECOLOR ||
-            var.red.length != 8 ||
-            var.green.length != 8 ||
-            var.blue.length != 8) {
-
-            fprintf(stderr, "Unsupported framebuffer format\n");
-        goto error;
-            }
-
-            size_t required =
-            (size_t)(var.yoffset + var.yres) * fix.line_length;
-
-            if (required > fix.smem_len ||
-                fix.line_length < (var.xoffset + var.xres) * 4ULL) {
-
-                fprintf(stderr, "Invalid framebuffer dimensions\n");
+        if (draw_image(&display, image, width, height) < 0)
             goto error;
-                }
 
-                size_t pixel_count =
-                (size_t)var.xres * var.yres;
+        /*
+         * Keep the image on screen, re-presenting it every second so it
+         * survives a framebuffer handover during boot.
+         */
+        while (!stop_requested) {
+            if (sleep_ms(1000) < 0)
+                break;
 
-                if (var.xres != 0 &&
-                    pixel_count / var.xres != var.yres) {
-
-                    fprintf(stderr, "Invalid backbuffer dimensions\n");
+            if (present_frame(&display) < 0 &&
+                draw_image(&display, image, width, height) < 0)
                 goto error;
-                    }
+        }
+    }
 
-                    if (pixel_count > SIZE_MAX / sizeof(uint32_t)) {
-                        fprintf(stderr, "Backbuffer size overflow\n");
-                        goto error;
-                    }
+    ioctl(tty_fd, KDSETMODE, original_kd_mode);
+    kd_mode_changed = 0;
 
-                    fb = mmap(
-                        NULL,
-                        fix.smem_len,
-                        PROT_READ | PROT_WRITE,
-                        MAP_SHARED,
-                        fb_fd,
-                        0
-                    );
+    display_close(&display);
 
-                    if (fb == MAP_FAILED) {
-                        perror("Framebuffer mmap");
-                        goto error;
-                    }
+    close(tty_fd);
+    tty_fd = -1;
 
-                    backbuffer = calloc(pixel_count, sizeof(uint32_t));
-
-                    if (!backbuffer) {
-                        perror("Framebuffer backbuffer allocation");
-                        goto error;
-                    }
-
-                    if (ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) < 0) {
-                        perror("KDSETMODE");
-                        goto error;
-                    }
-
-                    kd_mode_changed = 1;
-
-                    const char *extension = strrchr(argv[1], '.');
-
-                    if (extension && strcasecmp(extension, ".webp") == 0) {
-
-                        if (show_webp(
-                            argv[1],
-                            fb,
-                            &fix,
-                            &var,
-                            backbuffer) < 0) {
-
-                            goto error;
-                            }
-
-                    } else {
-
-                        int width;
-                        int height;
-                        int channels;
-
-                        image = stbi_load(
-                            argv[1],
-                            &width,
-                            &height,
-                            &channels,
-                            4
-                        );
-
-                        if (!image) {
-                            fprintf(
-                                stderr,
-                                "Cannot load image: %s\n",
-                                argv[1]
-                            );
-
-                            goto error;
-                        }
-
-                        draw_image(
-                            backbuffer,
-                            fb,
-                            &fix,
-                            &var,
-                            image,
-                            width,
-                            height
-                        );
-
-                        while (!stop_requested)
-                            sleep(1);
-                    }
-
-                    ioctl(tty_fd, KDSETMODE, original_kd_mode);
-                    kd_mode_changed = 0;
-
-                    munmap(fb, fix.smem_len);
-                    fb = MAP_FAILED;
-
-                    close(fb_fd);
-                    fb_fd = -1;
-
-                    close(tty_fd);
-                    tty_fd = -1;
-
-                    free(backbuffer);
-                    backbuffer = NULL;
-
-                    if (image)
-                        stbi_image_free(image);
+    if (image)
+        stbi_image_free(image);
 
     return EXIT_SUCCESS;
 
@@ -635,16 +713,10 @@ int main(int argc, char **argv)
     if (kd_mode_changed)
         ioctl(tty_fd, KDSETMODE, original_kd_mode);
 
-    if (fb != MAP_FAILED)
-        munmap(fb, fix.smem_len);
-
-    if (fb_fd >= 0)
-        close(fb_fd);
+    display_close(&display);
 
     if (tty_fd >= 0)
         close(tty_fd);
-
-    free(backbuffer);
 
     if (image)
         stbi_image_free(image);
