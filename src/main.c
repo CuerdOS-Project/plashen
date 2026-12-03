@@ -238,6 +238,17 @@ struct display {
     uint32_t *buffer;
 };
 
+/*
+ * Directory descriptor for /dev, opened at startup.
+ *
+ * We are started from the initramfs. After switch_root our root directory is
+ * still the (now emptied) initramfs, so the path "/dev/fb0" no longer exists
+ * for us, even though the real /dev - the same devtmpfs, moved to the new
+ * root - keeps getting the new GPU driver's framebuffer. A descriptor opened
+ * before the switch keeps pointing at the real one.
+ */
+static int dev_dir_fd = -1;
+
 /* errno of the last failed open()/ioctl() in display_open(), for the log. */
 static int open_errno = 0;
 
@@ -257,7 +268,13 @@ static int display_open(struct display *d)
     d->fd = -1;
     d->buffer = NULL;
 
-    d->fd = open(FB_DEVICE, O_RDWR | O_CLOEXEC);
+    d->fd = -1;
+
+    if (dev_dir_fd >= 0)
+        d->fd = openat(dev_dir_fd, "fb0", O_RDWR | O_CLOEXEC);
+
+    if (d->fd < 0)
+        d->fd = open(FB_DEVICE, O_RDWR | O_CLOEXEC);
 
     if (d->fd < 0) {
         open_errno = errno;
@@ -659,6 +676,8 @@ int main(int argc, char **argv)
     /* Shut down cleanly (restoring the console) after the timeout. */
     alarm(SPLASH_TIMEOUT_SECONDS);
 
+    dev_dir_fd = open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
     tty_fd = open("/dev/tty3", O_RDWR | O_CLOEXEC);
 
     if (tty_fd < 0) {
@@ -719,6 +738,9 @@ int main(int argc, char **argv)
                 goto error;
         }
     }
+
+    if (dev_dir_fd >= 0)
+        close(dev_dir_fd);
 
     fprintf(stderr, "plashen: exiting, last signal: %d\n", (int)last_signal);
 
