@@ -1,16 +1,9 @@
 #!/bin/sh
-# ALTERNATIVA al plashen-stop basado en el socket: apagar el splash
-# desde el propio servicio de greetd, justo antes de que arranque.
-#
-# Sustituye al run de /etc/sv/greetd (el de Void trae solo
-# "exec greetd 2>&1"). Si usas este enfoque, puedes dejar el
-# plashen-stop original como red de seguridad o quitarlo.
-#
-# Nota: aqui el splash se apaga antes de que greetd lance el greeter,
-# por lo que puede verse un instante la consola de texto hasta que el
-# greeter pinte su pantalla. El enfoque por socket de
-# /run/greetd.sock es mas limpio visualmente.
 
-sv down plashen
+pkill -TERM -x plashen 2>/dev/null || true
+
+while pgrep -x plashen >/dev/null 2>&1; do
+    sleep 0.1
+done
 
 exec greetd 2>&1
