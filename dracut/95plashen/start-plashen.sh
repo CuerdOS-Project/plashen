@@ -1,5 +1,17 @@
 #!/bin/sh
 
+log() {
+    echo "<6>plashen: $*" > /dev/kmsg
+}
+
+# Permitir desactivar Plashen desde la línea de comandos de Limine.
+case " $(cat /proc/cmdline) " in
+    *" nosplash "*)
+        log "Plashen desactivado mediante nosplash"
+        exit 0
+        ;;
+esac
+
 (
     i=0
     fb_name=""
@@ -11,7 +23,6 @@
             fb_name=$(cat /sys/class/graphics/fb0/name 2>/dev/null)
             fb_bpp=$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)
 
-            # El renderizador actual requiere 32 bpp.
             if [ -n "$fb_name" ] && [ "$fb_bpp" = "32" ]; then
                 break
             fi
