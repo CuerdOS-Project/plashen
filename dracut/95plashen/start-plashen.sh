@@ -41,8 +41,11 @@ esac
     /usr/sbin/chvt 3 >/dev/null 2>&1 || true
 
     # Iniciar el splash.
-    /usr/bin/plashen /usr/share/plashen/splash.webp \
-        >/run/plashen.log 2>&1 &
+    (
+        /usr/bin/plashen /usr/share/plashen/splash.webp \
+            >/run/plashen.log 2>&1
+        echo "plashen: process exit status $?" >>/run/plashen.log
+    ) &
 
     echo $! >/run/plashen.pid
 

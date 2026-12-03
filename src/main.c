@@ -22,10 +22,11 @@
 #define SPLASH_TIMEOUT_SECONDS 60
 
 static volatile sig_atomic_t stop_requested = 0;
+static volatile sig_atomic_t last_signal = 0;
 
 static void handle_signal(int sig)
 {
-    (void)sig;
+    last_signal = sig;
     stop_requested = 1;
 }
 
@@ -524,6 +525,8 @@ static int show_webp(
             info.frame_count
         );
 
+        int passes = 0;
+
         while (!stop_requested) {
             int previous_timestamp = 0;
             int frames_played = 0;
@@ -589,6 +592,11 @@ static int show_webp(
                 return -1;
             }
 
+            passes++;
+
+            if (passes <= 10)
+                fprintf(stderr, "plashen: animation pass %d done\n", passes);
+
             WebPAnimDecoderReset(decoder);
         }
 
@@ -618,6 +626,9 @@ int main(int argc, char **argv)
 
         return EXIT_FAILURE;
     }
+
+    /* Messages must reach the log even if we get killed. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
 
     struct sigaction sa;
 
@@ -694,6 +705,8 @@ int main(int argc, char **argv)
                 goto error;
         }
     }
+
+    fprintf(stderr, "plashen: exiting, last signal: %d\n", (int)last_signal);
 
     ioctl(tty_fd, KDSETMODE, original_kd_mode);
     kd_mode_changed = 0;
