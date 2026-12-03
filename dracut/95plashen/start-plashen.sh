@@ -5,10 +5,12 @@ log() {
 }
 
 # Permitir desactivar Plashen desde la línea de comandos de Limine.
-case " $(cat /proc/cmdline) " in
+read -r cmdline < /proc/cmdline
+
+case " $cmdline " in
     *" nosplash "*)
-        log "Plashen desactivado mediante nosplash"
-        exit 0
+        log "Plashen disabled using nosplash"
+        return 0
         ;;
 esac
 
