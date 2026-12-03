@@ -221,7 +221,7 @@ static int sleep_ms(int milliseconds)
 #define FB_DEVICE "/dev/fb0"
 
 /* How long to wait for the framebuffer to come back after a driver handover. */
-#define REOPEN_TIMEOUT_MS 5000
+#define REOPEN_TIMEOUT_MS 30000
 
 /*
  * Framebuffer state.
@@ -237,6 +237,9 @@ struct display {
     struct fb_var_screeninfo var;
     uint32_t *buffer;
 };
+
+/* errno of the last failed open()/ioctl() in display_open(), for the log. */
+static int open_errno = 0;
 
 static void display_close(struct display *d)
 {
@@ -256,12 +259,15 @@ static int display_open(struct display *d)
 
     d->fd = open(FB_DEVICE, O_RDWR | O_CLOEXEC);
 
-    if (d->fd < 0)
+    if (d->fd < 0) {
+        open_errno = errno;
         return -1;
+    }
 
     if (ioctl(d->fd, FBIOGET_FSCREENINFO, &d->fix) < 0 ||
         ioctl(d->fd, FBIOGET_VSCREENINFO, &d->var) < 0) {
-        display_close(d);
+        open_errno = errno;
+    display_close(d);
     return -1;
         }
 
@@ -322,11 +328,19 @@ static int display_reopen(struct display *d, int timeout_ms)
     display_close(d);
 
     for (int waited = 0; !stop_requested; waited += 100) {
-        if (display_open(d) == 0)
+        if (display_open(d) == 0) {
+            fprintf(stderr, "Framebuffer reopened after %d ms\n", waited);
             return 0;
+        }
 
-        if (waited >= timeout_ms)
+        if (waited >= timeout_ms) {
+            fprintf(
+                stderr,
+                "Framebuffer did not come back: %s\n",
+                strerror(open_errno)
+            );
             break;
+        }
 
         if (sleep_ms(100) < 0)
             break;
