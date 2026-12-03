@@ -18,6 +18,9 @@
 #include <webp/decode.h>
 #include <webp/demux.h>
 
+/* Maximum time the splash may stay on screen before exiting by itself. */
+#define SPLASH_TIMEOUT_SECONDS 60
+
 static volatile sig_atomic_t stop_requested = 0;
 
 static void handle_signal(int sig)
@@ -461,6 +464,10 @@ int main(int argc, char **argv)
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGALRM, &sa, NULL);
+
+    /* Shut down cleanly (restoring the console) after the timeout. */
+    alarm(SPLASH_TIMEOUT_SECONDS);
 
     tty_fd = open("/dev/tty3", O_RDWR | O_CLOEXEC);
 
