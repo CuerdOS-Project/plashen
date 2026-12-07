@@ -21,6 +21,13 @@
 /* Maximum time the splash may stay on screen before exiting by itself. */
 #define SPLASH_TIMEOUT_SECONDS 60
 
+/*
+ * While an animation plays, only the part of the screen that changed is
+ * redrawn. The whole RAM buffer is still sent to the framebuffer at this
+ * interval, so the screen is repaired if something drew over it.
+ */
+#define FULL_REFRESH_MS 1000
+
 static volatile sig_atomic_t stop_requested = 0;
 static volatile sig_atomic_t last_signal = 0;
 
@@ -32,63 +39,129 @@ static void handle_signal(int sig)
 
 
 /*
- * Bilinear interpolation of one RGBA channel.
+ * Mapping of one destination axis onto the source image.
  *
- * RGB values are premultiplied by alpha before interpolation
- * to avoid unwanted dark fringes around transparent pixels.
+ * For every destination pixel it holds the two source pixels that get
+ * blended (i0, i1) and the weight of the second one (frac, 0..255). It is
+ * computed once per geometry instead of once per pixel and per frame, which
+ * removes all the divisions from the drawing loop.
  */
-static inline uint32_t bilinear_channel(
-    const unsigned char *p00,
-    const unsigned char *p10,
-    const unsigned char *p01,
-    const unsigned char *p11,
-    unsigned int channel,
-    unsigned int fx,
-    unsigned int fy)
+struct axis_map {
+    unsigned int n;
+    uint32_t *i0;
+    uint32_t *i1;
+    uint16_t *frac;
+};
+
+static void axis_free(struct axis_map *m)
 {
-    uint32_t c00 = (uint32_t)p00[channel] * p00[3];
-    uint32_t c10 = (uint32_t)p10[channel] * p10[3];
-    uint32_t c01 = (uint32_t)p01[channel] * p01[3];
-    uint32_t c11 = (uint32_t)p11[channel] * p11[3];
+    free(m->i0);
+    free(m->i1);
+    free(m->frac);
 
-    uint64_t top =
-    (uint64_t)c00 * (256 - fx) +
-    (uint64_t)c10 * fx;
+    m->i0 = NULL;
+    m->i1 = NULL;
+    m->frac = NULL;
+    m->n = 0;
+}
 
-    uint64_t bottom =
-    (uint64_t)c01 * (256 - fx) +
-    (uint64_t)c11 * fx;
+static int axis_build(
+    struct axis_map *m,
+    unsigned int dst_len,
+    int src_len,
+    int *exact)
+{
+    axis_free(m);
 
-    uint64_t value =
-    top * (256 - fy) +
-    bottom * fy;
+    m->i0 = malloc((size_t)dst_len * sizeof(*m->i0));
+    m->i1 = malloc((size_t)dst_len * sizeof(*m->i1));
+    m->frac = malloc((size_t)dst_len * sizeof(*m->frac));
 
-    const uint64_t denominator = 255ULL * 65536ULL;
+    if (!m->i0 || !m->i1 || !m->frac) {
+        axis_free(m);
+        return -1;
+    }
 
-    return (uint32_t)(
-        (value + denominator / 2) / denominator
-    );
+    m->n = dst_len;
+
+    const int64_t max_src = ((int64_t)src_len - 1) * 65536;
+
+    for (unsigned int i = 0; i < dst_len; i++) {
+
+        /* Map the destination pixel center to source coordinates (16.16). */
+        uint64_t num = ((uint64_t)i * 2 + 1) * (uint64_t)src_len;
+
+        int64_t src =
+        (int64_t)((num * 32768ULL) / dst_len) - 32768;
+
+        if (src < 0)
+            src = 0;
+
+        if (src > max_src)
+            src = max_src;
+
+        uint32_t i0 = (uint32_t)(src >> 16);
+
+        m->i0[i] = i0;
+        m->i1[i] = i0 + 1 < (uint32_t)src_len ? i0 + 1 : i0;
+        m->frac[i] = (uint16_t)((src >> 8) & 0xff);
+
+        if (m->frac[i] != 0)
+            *exact = 0;
+    }
+
+    return 0;
 }
 
 /*
- * Render an image into an intermediate RAM buffer
- * using bilinear interpolation.
+ * Everything that depends only on the screen size and the source size:
+ * where the image goes on screen and how destination pixels map to source
+ * pixels.
  */
-static void render_image(
-    uint32_t *buffer,
+struct scaler {
+    int ready;
+    unsigned int xres;
+    unsigned int yres;
+    int src_w;
+    int src_h;
+    unsigned int draw_w;
+    unsigned int draw_h;
+    unsigned int start_x;
+    unsigned int start_y;
+
+    /* Every destination pixel lands exactly on a source pixel (no blending). */
+    int exact;
+
+    struct axis_map xm;
+    struct axis_map ym;
+};
+
+static void scaler_free(struct scaler *s)
+{
+    axis_free(&s->xm);
+    axis_free(&s->ym);
+    s->ready = 0;
+}
+
+/*
+ * Returns 1 if the tables were (re)built, 0 if they were already valid,
+ * -1 on error.
+ */
+static int scaler_prepare(
+    struct scaler *s,
     const struct fb_var_screeninfo *var,
-    const unsigned char *image,
     int width,
     int height)
 {
-    memset(
-        buffer,
-        0,
-        (size_t)var->xres * var->yres * sizeof(uint32_t)
-    );
+    if (s->ready &&
+        s->xres == var->xres && s->yres == var->yres &&
+        s->src_w == width && s->src_h == height)
+        return 0;
+
+    scaler_free(s);
 
     if (width <= 0 || height <= 0)
-        return;
+        return -1;
 
     unsigned int draw_width;
     unsigned int draw_height;
@@ -98,14 +171,12 @@ static void render_image(
         (uint64_t)var->yres * width) {
 
         draw_width = var->xres;
-    draw_height =
-    (uint64_t)height * var->xres / width;
+    draw_height = (uint64_t)height * var->xres / width;
 
         } else {
 
             draw_height = var->yres;
-            draw_width =
-            (uint64_t)width * var->yres / height;
+            draw_width = (uint64_t)width * var->yres / height;
         }
 
         if (draw_width == 0)
@@ -114,90 +185,265 @@ static void render_image(
     if (draw_height == 0)
         draw_height = 1;
 
-    unsigned int start_x = (var->xres - draw_width) / 2;
-    unsigned int start_y = (var->yres - draw_height) / 2;
+    s->exact = 1;
 
-    int64_t max_src_x = ((int64_t)width - 1) * 65536;
-    int64_t max_src_y = ((int64_t)height - 1) * 65536;
+    if (axis_build(&s->xm, draw_width, width, &s->exact) < 0 ||
+        axis_build(&s->ym, draw_height, height, &s->exact) < 0) {
 
-    for (unsigned int y = 0; y < draw_height; y++) {
+        scaler_free(s);
+    return -1;
+        }
 
-        /* Map destination pixel center to source coordinates. */
-        uint64_t y_num = ((uint64_t)y * 2 + 1) * height;
+        s->xres = var->xres;
+        s->yres = var->yres;
+        s->src_w = width;
+        s->src_h = height;
+        s->draw_w = draw_width;
+        s->draw_h = draw_height;
+        s->start_x = (var->xres - draw_width) / 2;
+        s->start_y = (var->yres - draw_height) / 2;
+        s->ready = 1;
 
-        int64_t src_y =
-        (int64_t)((y_num * 32768ULL) / draw_height) -
-        32768;
+        return 1;
+}
 
-        if (src_y < 0)
-            src_y = 0;
+/*
+ * Render part of an image into the intermediate RAM buffer using bilinear
+ * interpolation. The rectangle is given in image coordinates on screen
+ * (relative to the top left corner of the drawn image), end exclusive.
+ *
+ * RGB values are premultiplied by alpha before interpolation to avoid
+ * unwanted dark fringes around transparent pixels; the result is the image
+ * composited over black.
+ */
+static void render_rect(
+    uint32_t *buffer,
+    const struct fb_var_screeninfo *var,
+    const struct scaler *s,
+    const unsigned char *image,
+    unsigned int x_lo,
+    unsigned int x_hi,
+    unsigned int y_lo,
+    unsigned int y_hi)
+{
+    const unsigned int red_shift = var->red.offset;
+    const unsigned int green_shift = var->green.offset;
+    const unsigned int blue_shift = var->blue.offset;
 
-        if (src_y > max_src_y)
-            src_y = max_src_y;
+    const size_t stride = (size_t)s->src_w * 4;
 
-        unsigned int y0 = (unsigned int)(src_y >> 16);
-        unsigned int y1 = y0 + 1 < (unsigned int)height
-        ? y0 + 1
-        : y0;
+    const uint32_t *xi0 = s->xm.i0;
+    const uint32_t *xi1 = s->xm.i1;
+    const uint16_t *xfrac = s->xm.frac;
 
-        unsigned int fy = (unsigned int)((src_y >> 8) & 0xff);
+    for (unsigned int y = y_lo; y < y_hi; y++) {
 
-        for (unsigned int x = 0; x < draw_width; x++) {
+        uint32_t *out =
+        buffer +
+        (size_t)(s->start_y + y) * var->xres +
+        s->start_x;
 
-            uint64_t x_num = ((uint64_t)x * 2 + 1) * width;
+        const unsigned char *row0 = image + (size_t)s->ym.i0[y] * stride;
 
-            int64_t src_x =
-            (int64_t)((x_num * 32768ULL) / draw_width) -
-            32768;
+        if (s->exact) {
 
-            if (src_x < 0)
-                src_x = 0;
+            /* No blending needed: only apply the alpha. */
+            for (unsigned int x = x_lo; x < x_hi; x++) {
 
-            if (src_x > max_src_x)
-                src_x = max_src_x;
+                const unsigned char *p = row0 + (size_t)xi0[x] * 4;
 
-            unsigned int x0 = (unsigned int)(src_x >> 16);
-            unsigned int x1 = x0 + 1 < (unsigned int)width
-            ? x0 + 1
-            : x0;
+                uint32_t a = p[3];
+                uint32_t r = p[0];
+                uint32_t g = p[1];
+                uint32_t b = p[2];
 
-            unsigned int fx = (unsigned int)((src_x >> 8) & 0xff);
+                if (a != 255) {
+                    r = (r * a + 127) / 255;
+                    g = (g * a + 127) / 255;
+                    b = (b * a + 127) / 255;
+                }
 
-            const unsigned char *p00 =
-            image + ((size_t)y0 * width + x0) * 4;
+                out[x] =
+                (r << red_shift) |
+                (g << green_shift) |
+                (b << blue_shift);
+            }
 
-            const unsigned char *p10 =
-            image + ((size_t)y0 * width + x1) * 4;
+            continue;
+        }
 
-            const unsigned char *p01 =
-            image + ((size_t)y1 * width + x0) * 4;
+        const unsigned char *row1 = image + (size_t)s->ym.i1[y] * stride;
 
-            const unsigned char *p11 =
-            image + ((size_t)y1 * width + x1) * 4;
+        const uint32_t fy = s->ym.frac[y];
+        const uint32_t wy0 = 256 - fy;
 
-            uint32_t red = bilinear_channel(
-                p00, p10, p01, p11, 0, fx, fy
-            );
+        for (unsigned int x = x_lo; x < x_hi; x++) {
 
-            uint32_t green = bilinear_channel(
-                p00, p10, p01, p11, 1, fx, fy
-            );
+            const uint32_t fx = xfrac[x];
+            const uint32_t wx0 = 256 - fx;
 
-            uint32_t blue = bilinear_channel(
-                p00, p10, p01, p11, 2, fx, fy
-            );
+            /* The four weights add up to 65536. */
+            const uint32_t w00 = wx0 * wy0;
+            const uint32_t w10 = fx * wy0;
+            const uint32_t w01 = wx0 * fy;
+            const uint32_t w11 = fx * fy;
 
-            uint32_t pixel =
-            (red << var->red.offset) |
-            (green << var->green.offset) |
-            (blue << var->blue.offset);
+            const unsigned char *p00 = row0 + (size_t)xi0[x] * 4;
+            const unsigned char *p10 = row0 + (size_t)xi1[x] * 4;
+            const unsigned char *p01 = row1 + (size_t)xi0[x] * 4;
+            const unsigned char *p11 = row1 + (size_t)xi1[x] * 4;
 
-            buffer[
-                (size_t)(start_y + y) * var->xres +
-                start_x + x
-            ] = pixel;
+            const uint32_t a00 = p00[3];
+            const uint32_t a10 = p10[3];
+            const uint32_t a01 = p01[3];
+            const uint32_t a11 = p11[3];
+
+            uint32_t red;
+            uint32_t green;
+            uint32_t blue;
+
+            if ((a00 & a10 & a01 & a11) == 255) {
+
+                /* Fully opaque neighbourhood: alpha cancels out. */
+                red =
+                (p00[0] * w00 + p10[0] * w10 +
+                p01[0] * w01 + p11[0] * w11 + 32768) >> 16;
+
+                green =
+                (p00[1] * w00 + p10[1] * w10 +
+                p01[1] * w01 + p11[1] * w11 + 32768) >> 16;
+
+                blue =
+                (p00[2] * w00 + p10[2] * w10 +
+                p01[2] * w01 + p11[2] * w11 + 32768) >> 16;
+
+            } else {
+
+                /*
+                 * Largest possible sum is 255 * 255 * 65536 plus the
+                 * rounding term, which still fits in 32 bits.
+                 */
+                red =
+                (p00[0] * a00 * w00 + p10[0] * a10 * w10 +
+                p01[0] * a01 * w01 + p11[0] * a11 * w11 +
+                8355840u) / 16711680u;
+
+                green =
+                (p00[1] * a00 * w00 + p10[1] * a10 * w10 +
+                p01[1] * a01 * w01 + p11[1] * a11 * w11 +
+                8355840u) / 16711680u;
+
+                blue =
+                (p00[2] * a00 * w00 + p10[2] * a10 * w10 +
+                p01[2] * a01 * w01 + p11[2] * a11 * w11 +
+                8355840u) / 16711680u;
+            }
+
+            out[x] =
+            (red << red_shift) |
+            (green << green_shift) |
+            (blue << blue_shift);
         }
     }
+}
+
+static inline uint32_t load32(const unsigned char *p)
+{
+    uint32_t value;
+
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+/*
+ * Bounding box (inclusive) of the pixels that differ between two RGBA
+ * images of the same size. Returns 0 if they are identical.
+ */
+static int image_diff(
+    const unsigned char *a,
+    const unsigned char *b,
+    int width,
+    int height,
+    unsigned int *x0,
+    unsigned int *y0,
+    unsigned int *x1,
+    unsigned int *y1)
+{
+    const size_t stride = (size_t)width * 4;
+
+    int top = -1;
+    int bottom = -1;
+    int left = width;
+    int right = 0;
+
+    for (int y = 0; y < height; y++) {
+
+        const unsigned char *ra = a + (size_t)y * stride;
+        const unsigned char *rb = b + (size_t)y * stride;
+
+        if (memcmp(ra, rb, stride) == 0)
+            continue;
+
+        if (top < 0)
+            top = y;
+
+        bottom = y;
+
+        /* Only look further out than the box found so far. */
+        int x = 0;
+
+        while (x < left &&
+            load32(ra + (size_t)x * 4) == load32(rb + (size_t)x * 4))
+            x++;
+
+        if (x < left)
+            left = x;
+
+        x = width - 1;
+
+        while (x > right &&
+            load32(ra + (size_t)x * 4) == load32(rb + (size_t)x * 4))
+            x--;
+
+        if (x > right)
+            right = x;
+    }
+
+    if (top < 0)
+        return 0;
+
+    *x0 = (unsigned int)left;
+    *y0 = (unsigned int)top;
+    *x1 = (unsigned int)right;
+    *y1 = (unsigned int)bottom;
+
+    return 1;
+}
+
+/*
+ * Range [*lo, *hi) of destination pixels along one axis that read any of
+ * the source pixels s0..s1 (inclusive). Returns 0 if there are none.
+ */
+static int axis_dirty(
+    const struct axis_map *m,
+    unsigned int s0,
+    unsigned int s1,
+    unsigned int *lo,
+    unsigned int *hi)
+{
+    unsigned int a = 0;
+    unsigned int b = m->n;
+
+    while (a < m->n && m->i1[a] < s0)
+        a++;
+
+    while (b > a && m->i0[b - 1] > s1)
+        b--;
+
+    *lo = a;
+    *hi = b;
+
+    return a < b;
 }
 
 
@@ -215,6 +461,15 @@ static int sleep_ms(int milliseconds)
         ;
 
     return stop_requested ? -1 : 0;
+}
+
+static int64_t now_ms(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 
@@ -236,6 +491,14 @@ struct display {
     struct fb_fix_screeninfo fix;
     struct fb_var_screeninfo var;
     uint32_t *buffer;
+
+    struct scaler scaler;
+
+    /*
+     * Set while the RAM buffer may not reflect what is on screen (freshly
+     * (re)opened framebuffer): the next draw must render and send everything.
+     */
+    int full_redraw;
 };
 
 /*
@@ -261,14 +524,14 @@ static void display_close(struct display *d)
 
     free(d->buffer);
     d->buffer = NULL;
+
+    scaler_free(&d->scaler);
 }
 
 static int display_open(struct display *d)
 {
     d->fd = -1;
     d->buffer = NULL;
-
-    d->fd = -1;
 
     if (dev_dir_fd >= 0)
         d->fd = openat(dev_dir_fd, "fb0", O_RDWR | O_CLOEXEC);
@@ -333,6 +596,8 @@ static int display_open(struct display *d)
                         return -1;
                     }
 
+                    d->full_redraw = 1;
+
                     return 0;
 }
 
@@ -392,56 +657,140 @@ static int write_all(int fd, const void *data, size_t size, off_t offset)
 }
 
 /*
- * Copy the completed RAM buffer to the framebuffer.
+ * Copy a rectangle of the RAM buffer (screen coordinates, end exclusive)
+ * to the framebuffer.
  */
-static int present_frame(struct display *d)
+static int present_rect(
+    struct display *d,
+    unsigned int x0,
+    unsigned int y0,
+    unsigned int x1,
+    unsigned int y1)
 {
     const struct fb_fix_screeninfo *fix = &d->fix;
     const struct fb_var_screeninfo *var = &d->var;
 
     size_t row_size = (size_t)var->xres * sizeof(uint32_t);
 
-    /* Fast path: contiguous framebuffer, one single write. */
-    if (var->xoffset == 0 && fix->line_length == row_size) {
+    if (x0 >= x1 || y0 >= y1)
+        return 0;
+
+    /* A wide rectangle is cheaper to send as whole rows. */
+    if ((uint64_t)(x1 - x0) * 2 >= var->xres) {
+        x0 = 0;
+        x1 = var->xres;
+    }
+
+    /* Fast path: whole rows of a contiguous framebuffer, one single write. */
+    if (x0 == 0 && x1 == var->xres &&
+        var->xoffset == 0 && fix->line_length == row_size) {
+
         return write_all(
             d->fd,
-            d->buffer,
-            row_size * var->yres,
-            (off_t)var->yoffset * fix->line_length
+            d->buffer + (size_t)y0 * var->xres,
+                         row_size * (y1 - y0),
+                         (off_t)(y0 + var->yoffset) * fix->line_length
         );
-    }
+        }
 
-    for (unsigned int y = 0; y < var->yres; y++) {
-        off_t offset =
-        (off_t)(y + var->yoffset) * fix->line_length +
-        (off_t)var->xoffset * sizeof(uint32_t);
+        for (unsigned int y = y0; y < y1; y++) {
+            off_t offset =
+            (off_t)(y + var->yoffset) * fix->line_length +
+            (off_t)(x0 + var->xoffset) * sizeof(uint32_t);
 
-        if (write_all(
-            d->fd,
-            d->buffer + (size_t)y * var->xres,
-                      row_size,
-                      offset) < 0)
-            return -1;
-    }
+            if (write_all(
+                d->fd,
+                d->buffer + (size_t)y * var->xres + x0,
+                          (size_t)(x1 - x0) * sizeof(uint32_t),
+                          offset) < 0)
+                return -1;
+        }
 
-    return 0;
+        return 0;
+}
+
+/*
+ * Copy the completed RAM buffer to the framebuffer.
+ */
+static int present_frame(struct display *d)
+{
+    return present_rect(d, 0, 0, d->var.xres, d->var.yres);
 }
 
 /*
  * Draw an image; if the framebuffer disappeared (driver handover),
  * reopen it and try again. Returns 0 on success (or when stopping).
+ *
+ * If prev is not NULL it must be the image that was drawn last. Then only
+ * the area that differs from it is rendered and sent, which is what makes
+ * animations cheap when most of the picture does not change.
  */
-static int draw_image(
+static int draw_frame(
     struct display *d,
     const unsigned char *image,
     int width,
-    int height)
+    int height,
+    const unsigned char *prev)
 {
     for (int attempt = 0; attempt < 3 && !stop_requested; attempt++) {
-        render_image(d->buffer, &d->var, image, width, height);
 
-        if (present_frame(d) == 0)
+        int rebuilt = scaler_prepare(&d->scaler, &d->var, width, height);
+
+        if (rebuilt < 0)
+            return -1;
+
+        if (rebuilt)
+            d->full_redraw = 1;
+
+        const struct scaler *s = &d->scaler;
+        const struct fb_var_screeninfo *var = &d->var;
+
+        /* Area to send, in screen coordinates, end exclusive. */
+        unsigned int x0;
+        unsigned int y0;
+        unsigned int x1;
+        unsigned int y1;
+
+        if (d->full_redraw || !prev) {
+
+            memset(
+                d->buffer,
+                0,
+                (size_t)var->xres * var->yres * sizeof(uint32_t)
+            );
+
+            render_rect(d->buffer, var, s, image, 0, s->draw_w, 0, s->draw_h);
+
+            x0 = 0;
+            y0 = 0;
+            x1 = var->xres;
+            y1 = var->yres;
+
+        } else {
+
+            unsigned int sx0, sy0, sx1, sy1;
+            unsigned int dx0, dx1, dy0, dy1;
+
+            if (!image_diff(prev, image, width, height,
+                &sx0, &sy0, &sx1, &sy1))
+                return 0;
+
+            if (!axis_dirty(&s->xm, sx0, sx1, &dx0, &dx1) ||
+                !axis_dirty(&s->ym, sy0, sy1, &dy0, &dy1))
+                return 0;
+
+            render_rect(d->buffer, var, s, image, dx0, dx1, dy0, dy1);
+
+            x0 = s->start_x + dx0;
+            x1 = s->start_x + dx1;
+            y0 = s->start_y + dy0;
+            y1 = s->start_y + dy1;
+        }
+
+        if (present_rect(d, x0, y0, x1, y1) == 0) {
+            d->full_redraw = 0;
             return 0;
+        }
 
         fprintf(
             stderr,
@@ -456,25 +805,69 @@ static int draw_image(
     return stop_requested ? 0 : -1;
 }
 
-/*
- * Calculate elapsed milliseconds between two timestamps.
- */
-static long elapsed_ms(
-    const struct timespec *start,
-    const struct timespec *end)
+/* Draw a complete image, without any assumption about the screen content. */
+static int draw_image(
+    struct display *d,
+    const unsigned char *image,
+    int width,
+    int height)
 {
-    return
-    (end->tv_sec - start->tv_sec) * 1000L +
-    (end->tv_nsec - start->tv_nsec) / 1000000L;
+    return draw_frame(d, image, width, height, NULL);
+}
+
+/*
+ * Wait until the given time, re-sending the whole RAM buffer to the
+ * framebuffer once per FULL_REFRESH_MS. shown is the image that is on
+ * screen. Returns -1 if the display could not be recovered.
+ */
+static int wait_until(
+    struct display *d,
+    int64_t deadline,
+    const unsigned char *shown,
+    int width,
+    int height,
+    int64_t *last_refresh)
+{
+    for (;;) {
+        int64_t now = now_ms();
+
+        if (now - *last_refresh >= FULL_REFRESH_MS) {
+            *last_refresh = now;
+
+            if (present_frame(d) < 0 &&
+                draw_image(d, shown, width, height) < 0)
+                return -1;
+        }
+
+        if (stop_requested || now >= deadline)
+            return 0;
+
+        int64_t wake = *last_refresh + FULL_REFRESH_MS;
+
+        if (wake > deadline)
+            wake = deadline;
+
+        if (sleep_ms((int)(wake - now)) < 0)
+            return 0;
+    }
 }
 
 /*
  * Decode and display an animated WebP.
+ *
+ * Playback follows the clock: a frame that could not be drawn in time is
+ * skipped (it is still decoded, since frames are stored as deltas), so the
+ * animation lasts the same on slow machines and just looks less smooth.
  */
 static int show_webp(
     const char *path,
     struct display *display)
 {
+    int result = -1;
+    uint8_t *data = NULL;
+    uint8_t *shown = NULL;
+    WebPAnimDecoder *decoder = NULL;
+
     FILE *file = fopen(path, "rb");
 
     if (!file) {
@@ -495,7 +888,7 @@ static int show_webp(
         return -1;
     }
 
-    uint8_t *data = malloc((size_t)file_size);
+    data = malloc((size_t)file_size);
 
     if (!data) {
         fclose(file);
@@ -523,30 +916,24 @@ static int show_webp(
         WebPAnimDecoderOptions options;
 
         if (!WebPAnimDecoderOptionsInit(&options)) {
-            free(data);
             fprintf(stderr, "WebP decoder initialization failed\n");
-            return -1;
+            goto out;
         }
 
         options.color_mode = MODE_RGBA;
 
-        WebPAnimDecoder *decoder =
-        WebPAnimDecoderNew(&webp_data, &options);
+        decoder = WebPAnimDecoderNew(&webp_data, &options);
 
         if (!decoder) {
-            free(data);
             fprintf(stderr, "Cannot decode animated WebP\n");
-            return -1;
+            goto out;
         }
 
         WebPAnimInfo info;
 
         if (!WebPAnimDecoderGetInfo(decoder, &info)) {
-            WebPAnimDecoderDelete(decoder);
-            free(data);
-
             fprintf(stderr, "Cannot read WebP information\n");
-            return -1;
+            goto out;
         }
 
         printf(
@@ -556,61 +943,82 @@ static int show_webp(
             info.frame_count
         );
 
+        const int width = (int)info.canvas_width;
+        const int height = (int)info.canvas_height;
+        const size_t canvas_bytes = (size_t)width * height * 4;
+
+        /* Copy of the canvas that was drawn last. */
+        shown = malloc(canvas_bytes);
+
+        if (!shown) {
+            perror("WebP canvas allocation");
+            goto out;
+        }
+
+        int have_shown = 0;
         int passes = 0;
+
+        int64_t last_refresh = now_ms();
+        int64_t pass_start = last_refresh;
 
         while (!stop_requested) {
             int previous_timestamp = 0;
             int frames_played = 0;
+            int frames_drawn = 0;
+
+            /* End of the last frame, in ms from the start of the pass. */
+            int64_t pass_end = 0;
 
             while (!stop_requested &&
                 WebPAnimDecoderHasMoreFrames(decoder)) {
 
-                struct timespec frame_start;
-            struct timespec frame_end;
-
-            clock_gettime(CLOCK_MONOTONIC, &frame_start);
-
-            uint8_t *frame = NULL;
+                uint8_t *frame = NULL;
             int timestamp = 0;
 
             if (!WebPAnimDecoderGetNext(
                 decoder, &frame, &timestamp)) {
 
                 fprintf(stderr, "WebP frame decoding failed\n");
-            WebPAnimDecoderDelete(decoder);
-            free(data);
-            return -1;
+            goto out;
                 }
 
-                if (draw_image(
-                    display,
-                    frame,
-                    (int)info.canvas_width,
-                               (int)info.canvas_height) < 0) {
+                int delay = timestamp - previous_timestamp;
+                previous_timestamp = timestamp;
 
-                    fprintf(stderr, "Cannot draw WebP frame\n");
-                WebPAnimDecoderDelete(decoder);
-                free(data);
-                return -1;
-                               }
+                if (delay < 1)
+                    delay = 1;
 
-                               int delay = timestamp - previous_timestamp;
-                               previous_timestamp = timestamp;
+                pass_end += delay;
+                frames_played++;
 
-                               frames_played++;
+                const int64_t deadline = pass_start + pass_end;
 
-                               if (delay < 1)
-                                   delay = 1;
+                /* Skip frames whose time is already over (never the first). */
+                if (frames_played == 1 || now_ms() < deadline) {
 
-                clock_gettime(CLOCK_MONOTONIC, &frame_end);
+                    if (draw_frame(
+                        display,
+                        frame,
+                        width,
+                        height,
+                        have_shown ? shown : NULL) < 0) {
 
-                long elapsed =
-                elapsed_ms(&frame_start, &frame_end);
+                        fprintf(stderr, "Cannot draw WebP frame\n");
+                    goto out;
+                        }
 
-                int remaining = delay - (int)elapsed;
+                        memcpy(shown, frame, canvas_bytes);
+                        have_shown = 1;
+                        frames_drawn++;
+                }
 
-                if (remaining > 0 && sleep_ms(remaining) < 0)
-                    break;
+                if (wait_until(
+                    display, deadline, shown, width, height,
+                    &last_refresh) < 0) {
+
+                    fprintf(stderr, "Cannot refresh WebP frame\n");
+                goto out;
+                    }
                 }
 
                 if (stop_requested)
@@ -618,23 +1026,44 @@ static int show_webp(
 
             if (frames_played == 0) {
                 fprintf(stderr, "WebP animation contains no frames\n");
-                WebPAnimDecoderDelete(decoder);
-                free(data);
-                return -1;
+                goto out;
             }
 
             passes++;
 
             if (passes <= 10)
-                fprintf(stderr, "plashen: animation pass %d done\n", passes);
+                fprintf(
+                    stderr,
+                    "plashen: animation pass %d done (%d of %d frames drawn)\n",
+                        passes,
+                        frames_drawn,
+                        frames_played
+                );
 
             WebPAnimDecoderReset(decoder);
+
+            /*
+             * Keep the loop period exact. If we are far behind, restart from
+             * now instead of trying to catch up a whole pass.
+             */
+            int64_t next_start = pass_start + pass_end;
+            int64_t now = now_ms();
+
+            pass_start = now - next_start > 100 ? now : next_start;
         }
 
-        WebPAnimDecoderDelete(decoder);
-        free(data);
+        result = 0;
 
-        return 0;
+        out:
+
+        free(shown);
+
+        if (decoder)
+            WebPAnimDecoderDelete(decoder);
+
+    free(data);
+
+    return result;
 }
 
 int main(int argc, char **argv)
