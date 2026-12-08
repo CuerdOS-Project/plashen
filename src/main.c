@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <time.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <errno.h>
 #include <linux/fb.h>
 #include <linux/kd.h>
@@ -27,6 +28,26 @@
  * interval, so the screen is repaired if something drew over it.
  */
 #define FULL_REFRESH_MS 1000
+
+/*
+ * While waiting (static part of an animation, still image) the framebuffer
+ * is probed this often. A driver handover is noticed within this time even
+ * when there is nothing to draw, so the splash is back right away on the
+ * new framebuffer instead of after the next full refresh.
+ */
+#define PROBE_MS 20
+
+/*
+ * How far behind the clock a frame may be before the animation slows down
+ * instead of trying to catch up.
+ */
+#define MAX_LAG_MS 100
+
+/*
+ * The splash is cosmetic, so it runs at a lower priority and never competes
+ * with the boot for the CPU. When the CPU is free it still gets all of it.
+ */
+#define SPLASH_NICE 10
 
 static volatile sig_atomic_t stop_requested = 0;
 static volatile sig_atomic_t last_signal = 0;
@@ -631,6 +652,26 @@ static int display_reopen(struct display *d, int timeout_ms)
     return -1;
 }
 
+/*
+ * Cheap check that the framebuffer we hold is still the live one.
+ *
+ * Once the kernel replaces the firmware framebuffer, every call on the old
+ * descriptor fails (ENODEV). This ioctl cannot fail on a live framebuffer
+ * (display_open() already relies on it), so a failure means a handover.
+ */
+static int display_alive(const struct display *d)
+{
+    struct fb_var_screeninfo var;
+
+    if (d->fd < 0)
+        return 0;
+
+    if (ioctl(d->fd, FBIOGET_VSCREENINFO, &var) == 0)
+        return 1;
+
+    return errno == EINTR;
+}
+
 static int write_all(int fd, const void *data, size_t size, off_t offset)
 {
     const uint8_t *p = data;
@@ -817,8 +858,9 @@ static int draw_image(
 
 /*
  * Wait until the given time, re-sending the whole RAM buffer to the
- * framebuffer once per FULL_REFRESH_MS. shown is the image that is on
- * screen. Returns -1 if the display could not be recovered.
+ * framebuffer once per FULL_REFRESH_MS and checking every PROBE_MS that the
+ * framebuffer has not been replaced. shown is the image that is on screen.
+ * Returns -1 if the display could not be recovered.
  */
 static int wait_until(
     struct display *d,
@@ -830,6 +872,20 @@ static int wait_until(
 {
     for (;;) {
         int64_t now = now_ms();
+
+        if (!display_alive(d)) {
+            fprintf(stderr, "Framebuffer lost, reopening\n");
+
+            if (display_reopen(d, REOPEN_TIMEOUT_MS) < 0)
+                return stop_requested ? 0 : -1;
+
+            /* The new framebuffer is empty: draw everything again. */
+            if (draw_image(d, shown, width, height) < 0)
+                return -1;
+
+            now = now_ms();
+            *last_refresh = now;
+        }
 
         if (now - *last_refresh >= FULL_REFRESH_MS) {
             *last_refresh = now;
@@ -847,6 +903,9 @@ static int wait_until(
         if (wake > deadline)
             wake = deadline;
 
+        if (wake > now + PROBE_MS)
+            wake = now + PROBE_MS;
+
         if (sleep_ms((int)(wake - now)) < 0)
             return 0;
     }
@@ -855,9 +914,11 @@ static int wait_until(
 /*
  * Decode and display an animated WebP.
  *
- * Playback follows the clock: a frame that could not be drawn in time is
- * skipped (it is still decoded, since frames are stored as deltas), so the
- * animation lasts the same on slow machines and just looks less smooth.
+ * Every frame is drawn; none is ever skipped. Frames are paced by the clock
+ * while the machine keeps up. If it cannot (slow CPU, or the boot taking the
+ * CPU for a while) the animation simply plays slower, and after a stall it
+ * carries on from where it was instead of jumping ahead or rushing through
+ * the missed frames.
  */
 static int show_webp(
     const char *path,
@@ -964,7 +1025,8 @@ static int show_webp(
         while (!stop_requested) {
             int previous_timestamp = 0;
             int frames_played = 0;
-            int frames_drawn = 0;
+
+            const int64_t pass_wall_start = now_ms();
 
             /* End of the last frame, in ms from the start of the pass. */
             int64_t pass_end = 0;
@@ -993,24 +1055,29 @@ static int show_webp(
 
                 const int64_t deadline = pass_start + pass_end;
 
-                /* Skip frames whose time is already over (never the first). */
-                if (frames_played == 1 || now_ms() < deadline) {
+                if (draw_frame(
+                    display,
+                    frame,
+                    width,
+                    height,
+                    have_shown ? shown : NULL) < 0) {
 
-                    if (draw_frame(
-                        display,
-                        frame,
-                        width,
-                        height,
-                        have_shown ? shown : NULL) < 0) {
+                    fprintf(stderr, "Cannot draw WebP frame\n");
+                goto out;
+                    }
 
-                        fprintf(stderr, "Cannot draw WebP frame\n");
-                    goto out;
-                        }
+                    memcpy(shown, frame, canvas_bytes);
+                    have_shown = 1;
 
-                        memcpy(shown, frame, canvas_bytes);
-                        have_shown = 1;
-                        frames_drawn++;
-                }
+                    /*
+                     * Running late by a few frames is caught up by not sleeping.
+                     * Anything beyond that is not: the clock is moved forward, so
+                     * the animation slows down instead of fast-forwarding.
+                     */
+                    const int64_t late = now_ms() - deadline;
+
+                    if (late > MAX_LAG_MS)
+                        pass_start += late;
 
                 if (wait_until(
                     display, deadline, shown, width, height,
@@ -1034,22 +1101,19 @@ static int show_webp(
             if (passes <= 10)
                 fprintf(
                     stderr,
-                    "plashen: animation pass %d done (%d of %d frames drawn)\n",
+                    "plashen: animation pass %d done in %ld ms (nominal %ld ms)\n",
                         passes,
-                        frames_drawn,
-                        frames_played
+                        (long)(now_ms() - pass_wall_start),
+                        (long)pass_end
                 );
 
             WebPAnimDecoderReset(decoder);
 
-            /*
-             * Keep the loop period exact. If we are far behind, restart from
-             * now instead of trying to catch up a whole pass.
-             */
+            /* Keep the loop period exact, unless we are far behind. */
             int64_t next_start = pass_start + pass_end;
             int64_t now = now_ms();
 
-            pass_start = now - next_start > 100 ? now : next_start;
+            pass_start = now - next_start > MAX_LAG_MS ? now : next_start;
         }
 
         result = 0;
@@ -1101,6 +1165,9 @@ int main(int argc, char **argv)
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     sigaction(SIGALRM, &sa, NULL);
+
+    if (setpriority(PRIO_PROCESS, 0, SPLASH_NICE) < 0)
+        perror("setpriority");
 
     /* Shut down cleanly (restoring the console) after the timeout. */
     alarm(SPLASH_TIMEOUT_SECONDS);
@@ -1155,17 +1222,16 @@ int main(int argc, char **argv)
             goto error;
 
         /*
-         * Keep the image on screen, re-presenting it every second so it
-         * survives a framebuffer handover during boot.
+         * Keep the image on screen until stopped. It is re-presented every
+         * second and the framebuffer is probed continuously, so it survives
+         * a framebuffer handover during boot.
          */
-        while (!stop_requested) {
-            if (sleep_ms(1000) < 0)
-                break;
+        int64_t last_refresh = now_ms();
 
-            if (present_frame(&display) < 0 &&
-                draw_image(&display, image, width, height) < 0)
-                goto error;
-        }
+        if (wait_until(
+            &display, INT64_MAX, image, width, height,
+            &last_refresh) < 0)
+            goto error;
     }
 
     if (dev_dir_fd >= 0)
