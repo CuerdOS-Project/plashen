@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <linux/fb.h>
 #include <linux/kd.h>
+#include <linux/vt.h>
 
 #include <webp/decode.h>
 #include <webp/demux.h>
@@ -48,6 +49,56 @@
  * with the boot for the CPU. When the CPU is free it still gets all of it.
  */
 #define SPLASH_NICE 10
+
+/*
+ * Diagnostic switches, read from the kernel command line (plashen.novt,
+ * plashen.nokd, plashen.static, plashen.noreopen). All off by default.
+ *
+ *  novt      do not switch virtual terminal
+ *  nokd      do not put the VT in KD_GRAPHICS mode
+ *  static    draw the first frame once, then never touch the framebuffer
+ *  noreopen  on a driver handover, close the old framebuffer and stop
+ *            drawing instead of reopening the new driver's one
+ */
+static int opt_novt;
+static int opt_nokd;
+static int opt_static;
+static int opt_noreopen;
+
+static void parse_cmdline(void)
+{
+    char buf[4096];
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0)
+        return;
+
+    ssize_t n = read(fd, buf, sizeof(buf) - 2);
+    close(fd);
+
+    if (n <= 0)
+        return;
+
+    buf[n] = '\0';
+
+    char *save = NULL;
+
+    for (char *t = strtok_r(buf, " \t\n", &save); t;
+         t = strtok_r(NULL, " \t\n", &save)) {
+
+        if (!strcmp(t, "plashen.novt"))
+            opt_novt = 1;
+        else if (!strcmp(t, "plashen.nokd"))
+            opt_nokd = 1;
+        else if (!strcmp(t, "plashen.static"))
+            opt_static = 1;
+        else if (!strcmp(t, "plashen.noreopen"))
+            opt_noreopen = 1;
+    }
+
+    fprintf(stderr, "plashen: options novt=%d nokd=%d static=%d noreopen=%d\n",
+            opt_novt, opt_nokd, opt_static, opt_noreopen);
+}
 
 static volatile sig_atomic_t stop_requested = 0;
 static volatile sig_atomic_t last_signal = 0;
@@ -184,24 +235,16 @@ static int scaler_prepare(
     if (width <= 0 || height <= 0)
         return -1;
 
-    unsigned int draw_width;
-    unsigned int draw_height;
+    /*
+     * Stretch the image over the whole screen. The aspect ratio is not
+     * preserved on purpose: on a 4:3 screen a 16:9 image fills it instead
+     * of being letterboxed with black bars.
+     */
+    unsigned int draw_width = var->xres;
+    unsigned int draw_height = var->yres;
 
-    /* Preserve the original aspect ratio. */
-    if ((uint64_t)var->xres * height <=
-        (uint64_t)var->yres * width) {
-
-        draw_width = var->xres;
-    draw_height = (uint64_t)height * var->xres / width;
-
-        } else {
-
-            draw_height = var->yres;
-            draw_width = (uint64_t)width * var->yres / height;
-        }
-
-        if (draw_width == 0)
-            draw_width = 1;
+    if (draw_width == 0)
+        draw_width = 1;
 
     if (draw_height == 0)
         draw_height = 1;
@@ -496,6 +539,9 @@ static int64_t now_ms(void)
 
 #define FB_DEVICE "/dev/fb0"
 
+/* Virtual terminal used by the splash. */
+#define SPLASH_VT 3
+
 /* How long to wait for the framebuffer to come back after a driver handover. */
 #define REOPEN_TIMEOUT_MS 30000
 
@@ -520,6 +566,9 @@ struct display {
      * (re)opened framebuffer): the next draw must render and send everything.
      */
     int full_redraw;
+
+    /* Handover seen with plashen.noreopen: no longer drawing. */
+    int abandoned;
 };
 
 /*
@@ -759,6 +808,22 @@ static int present_frame(struct display *d)
 }
 
 /*
+ * Called when the framebuffer is gone. Reopens it, or with plashen.noreopen
+ * gives it up for good. Returns 0 on success, -1 if it could not be recovered.
+ */
+static int display_recover(struct display *d)
+{
+    if (opt_noreopen) {
+        display_close(d);
+        d->abandoned = 1;
+        fprintf(stderr, "plashen: framebuffer lost, not reopening (noreopen)\n");
+        return 0;
+    }
+
+    return display_reopen(d, REOPEN_TIMEOUT_MS);
+}
+
+/*
  * Draw an image; if the framebuffer disappeared (driver handover),
  * reopen it and try again. Returns 0 on success (or when stopping).
  *
@@ -774,6 +839,9 @@ static int draw_frame(
     const unsigned char *prev)
 {
     for (int attempt = 0; attempt < 3 && !stop_requested; attempt++) {
+
+        if (d->abandoned)
+            return 0;
 
         int rebuilt = scaler_prepare(&d->scaler, &d->var, width, height);
 
@@ -839,7 +907,7 @@ static int draw_frame(
                 strerror(errno)
         );
 
-        if (display_reopen(d, REOPEN_TIMEOUT_MS) < 0)
+        if (display_recover(d) < 0)
             break;
     }
 
@@ -873,21 +941,22 @@ static int wait_until(
     for (;;) {
         int64_t now = now_ms();
 
-        if (!display_alive(d)) {
+        if (!d->abandoned && !opt_static && !display_alive(d)) {
             fprintf(stderr, "Framebuffer lost, reopening\n");
 
-            if (display_reopen(d, REOPEN_TIMEOUT_MS) < 0)
+            if (display_recover(d) < 0)
                 return stop_requested ? 0 : -1;
 
             /* The new framebuffer is empty: draw everything again. */
-            if (draw_image(d, shown, width, height) < 0)
+            if (!d->abandoned && draw_image(d, shown, width, height) < 0)
                 return -1;
 
             now = now_ms();
             *last_refresh = now;
         }
 
-        if (now - *last_refresh >= FULL_REFRESH_MS) {
+        if (!d->abandoned && !opt_static &&
+            now - *last_refresh >= FULL_REFRESH_MS) {
             *last_refresh = now;
 
             if (present_frame(d) < 0 &&
@@ -905,6 +974,10 @@ static int wait_until(
 
         if (wake > now + PROBE_MS)
             wake = now + PROBE_MS;
+
+        /* Nothing to probe or refresh: sleep until the deadline. */
+        if (d->abandoned || opt_static)
+            wake = deadline < now + 1000 ? deadline : now + 1000;
 
         if (sleep_ms((int)(wake - now)) < 0)
             return 0;
@@ -1069,6 +1142,15 @@ static int show_webp(
                     memcpy(shown, frame, canvas_bytes);
                     have_shown = 1;
 
+                    /* plashen.static: first frame only, then leave the screen alone. */
+                    if (opt_static) {
+                        while (sleep_ms(1000) == 0)
+                            ;
+
+                        result = 0;
+                        goto out;
+                    }
+
                     /*
                      * Running late by a few frames is caught up by not sleeping.
                      * Anything beyond that is not: the clock is moved forward, so
@@ -1130,12 +1212,54 @@ static int show_webp(
     return result;
 }
 
+/*
+ * Virtual terminal handling.
+ *
+ * The splash switches to its own VT so the console does not show through.
+ * The VT that was active before is remembered and made active again on exit:
+ * otherwise the system keeps running with VT3 in the foreground while the
+ * display manager / compositor session lives on another VT, which is not
+ * the VT the rest of the system (greetd, seatd/logind, Sway) expects.
+ */
+static int vt_active(int tty_fd)
+{
+    struct vt_stat st;
+
+    if (ioctl(tty_fd, VT_GETSTATE, &st) < 0)
+        return -1;
+
+    return st.v_active;
+}
+
+/* Give the console back: text mode first, then the previous VT. */
+static void console_restore(
+    int tty_fd,
+    int kd_mode_changed,
+    int original_kd_mode,
+    int previous_vt)
+{
+    if (tty_fd < 0)
+        return;
+
+    if (kd_mode_changed)
+        ioctl(tty_fd, KDSETMODE, original_kd_mode);
+
+    /*
+     * Only go back if nobody else has moved to another VT in the meantime
+     * (a display manager that already took over must not be yanked away).
+     */
+    if (previous_vt > 0 && previous_vt != SPLASH_VT &&
+        vt_active(tty_fd) == SPLASH_VT)
+        ioctl(tty_fd, VT_ACTIVATE, previous_vt);
+}
+
 int main(int argc, char **argv)
 {
     int tty_fd = -1;
 
     int original_kd_mode = KD_TEXT;
     int kd_mode_changed = 0;
+    int previous_vt = -1;
 
     struct display display = { .fd = -1, .buffer = NULL };
 
@@ -1153,6 +1277,8 @@ int main(int argc, char **argv)
 
     /* Messages must reach the log even if we get killed. */
     setvbuf(stdout, NULL, _IOLBF, 0);
+
+    parse_cmdline();
 
     struct sigaction sa;
 
@@ -1174,7 +1300,8 @@ int main(int argc, char **argv)
 
     dev_dir_fd = open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
-    tty_fd = open("/dev/tty3", O_RDWR | O_CLOEXEC);
+    /* O_NOCTTY: never become the controlling terminal of this VT. */
+    tty_fd = open("/dev/tty3", O_RDWR | O_NOCTTY | O_CLOEXEC);
 
     if (tty_fd < 0) {
         perror("Cannot open TTY");
@@ -1191,12 +1318,21 @@ int main(int argc, char **argv)
         goto error;
     }
 
-    if (ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) < 0) {
-        perror("KDSETMODE");
-        goto error;
+    if (!opt_nokd) {
+        if (ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) < 0) {
+            perror("KDSETMODE");
+            goto error;
+        }
+
+        kd_mode_changed = 1;
     }
 
-    kd_mode_changed = 1;
+    /* Show the (graphics mode) splash VT, remembering where we came from. */
+    previous_vt = opt_novt ? -1 : vt_active(tty_fd);
+
+    if (!opt_novt && previous_vt != SPLASH_VT &&
+        ioctl(tty_fd, VT_ACTIVATE, SPLASH_VT) < 0)
+        perror("VT_ACTIVATE");
 
     const char *extension = strrchr(argv[1], '.');
 
@@ -1239,7 +1375,7 @@ int main(int argc, char **argv)
 
     fprintf(stderr, "plashen: exiting, last signal: %d\n", (int)last_signal);
 
-    ioctl(tty_fd, KDSETMODE, original_kd_mode);
+    console_restore(tty_fd, kd_mode_changed, original_kd_mode, previous_vt);
     kd_mode_changed = 0;
 
     display_close(&display);
@@ -1254,8 +1390,7 @@ int main(int argc, char **argv)
 
     error:
 
-    if (kd_mode_changed)
-        ioctl(tty_fd, KDSETMODE, original_kd_mode);
+    console_restore(tty_fd, kd_mode_changed, original_kd_mode, previous_vt);
 
     display_close(&display);
 

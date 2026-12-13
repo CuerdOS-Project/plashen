@@ -37,8 +37,7 @@ esac
     # No se encontró un framebuffer adecuado.
     [ -n "$fb_name" ] && [ "$fb_bpp" = "32" ] || exit 0
 
-    # Activar la VT utilizada por Plashen.
-    /usr/sbin/chvt 3 >/dev/null 2>&1 || true
+    # plashen switches to its VT itself (and switches back when it exits).
 
     # Iniciar el splash.
     (
